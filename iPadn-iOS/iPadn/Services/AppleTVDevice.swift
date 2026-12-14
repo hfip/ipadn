@@ -133,7 +133,7 @@ final class AppleTVDiscovery: ObservableObject {
         let session = BrowseSession(serviceType: Self.manualPairingServiceType) { [weak self] candidates in
             Task { @MainActor in
                 guard let self, self.searching else { return }
-                self.manualDevices = candidates.compactMap(Self.manualDevice(from:))
+                self.manualDevices = candidates.compactMap { Self.manualDevice(from: $0) }
                     .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             }
         }

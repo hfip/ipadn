@@ -2,13 +2,16 @@ import XCTest
 @testable import iPadn
 
 final class AppleTVInstallerTests: XCTestCase {
+    private var savedLocale: Locale!
+
     override func setUp() {
         super.setUp()
+        savedLocale = AppText.locale
         AppText.locale = Locale(identifier: "zh-Hans")
     }
 
     override func tearDown() {
-        AppText.locale = nil
+        AppText.locale = savedLocale
         super.tearDown()
     }
 

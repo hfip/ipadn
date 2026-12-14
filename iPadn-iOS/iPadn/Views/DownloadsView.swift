@@ -407,7 +407,8 @@ struct DownloadsView: View {
                 job: item.makeInstallJob(),
                 packageFileURL: item.fileURL,
                 packageIconURL: item.iconURL,
-                isTestFlight: true
+                isTestFlight: true,
+                isAppleTVPackage: item.isAppleTV
             )
             .sheetNotice()
             .environmentObject(store)
@@ -753,7 +754,7 @@ struct DownloadsView: View {
                                         }
                                         if let file = manager.fileURL(job) {
                                             Button("导出文件", systemImage: "square.and.arrow.up") { share = SharedFile(url: manager.exportURL(job) ?? file) }
-                                            if job.canInstallOnCurrentDevice {
+                                            if job.canInstallOnCurrentDevice || job.platformLabel == "tvOS" {
                                                 Button("安装", systemImage: "square.and.arrow.down") { installing = job }
                                             }
                                             Button("复制本机链接", systemImage: "link") {
@@ -1082,7 +1083,7 @@ struct DownloadsView: View {
                 .buttonStyle(RevealRowButtonStyle())
             }
 
-            if !editing && item.canInstallOnCurrentDevice {
+            if !editing && (item.canInstallOnCurrentDevice || item.isAppleTV) {
                 Button(isInstalling ? "正在处理…" : "安装") {
                     UX.tapLight()
                     installingTFItem = item
@@ -1259,7 +1260,7 @@ struct DownloadsView: View {
                     Button("任务详情", systemImage: "info.circle") {
                         inspectingTFItem = item
                     }
-                    if item.canInstallOnCurrentDevice {
+                    if item.canInstallOnCurrentDevice || item.isAppleTV {
                         Button("安装", systemImage: "square.and.arrow.down") {
                             installingTFItem = item
                         }
@@ -1581,7 +1582,8 @@ struct DownloadTaskRow: View {
         case .completed where celebrating:
             return .completedCheck
         case .completed:
-            return job.canInstallOnCurrentDevice ? .capsule(title: "安装", filled: true, enabled: true) : nil
+            return job.canInstallOnCurrentDevice || job.platformLabel == "tvOS"
+                ? .capsule(title: "安装", filled: true, enabled: true) : nil
         }
     }
     private var trailingAccessibilityLabel: String {
@@ -1632,7 +1634,7 @@ struct DownloadTaskRow: View {
                 action: handleTrailingTap
             )
             .accessibilityIdentifier(
-                job.status == .completed && !celebrating && job.canInstallOnCurrentDevice
+                job.status == .completed && !celebrating && (job.canInstallOnCurrentDevice || job.platformLabel == "tvOS")
                     ? "download.install." + job.app.id
                     : "download.action." + job.app.id
             )

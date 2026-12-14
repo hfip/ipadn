@@ -287,10 +287,12 @@ info = {"CFBundleDevelopmentRegion": "$(DEVELOPMENT_LANGUAGE)", "CFBundleExecuta
                                         "UTTypeConformsTo": ["public.zip-archive"], "UTTypeTagSpecification": {"public.filename-extension": ["ipa"]}}],
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True,
                                     "NSExceptionDomains": {"127.0.0.1": {"NSExceptionAllowsInsecureHTTPLoads": True}}},
-        "NSLocalNetworkUsageDescription": "通过本机回环地址加载签名资源和提供安装包文件，并查找本机的安装服务。",
-        # Native installation finds this device's remote pairing port, and on
-        # iOS 27 advertises iPadn as a computer the device can pair with.
-        "NSBonjourServices": ["_remotepairing._tcp", "_remotepairing-pairable-host._tcp"]}
+        "NSLocalNetworkUsageDescription": "通过本机回环地址加载签名资源和提供安装包文件，并查找本机与 Apple TV 的安装服务。",
+        # Native installation finds this device's remote pairing port, on
+        # iOS 27 advertises iPadn as a computer the device can pair with, and
+        # finds an Apple TV waiting to pair or already paired.
+        "NSBonjourServices": ["_remotepairing._tcp", "_remotepairing-pairable-host._tcp",
+                              "_remotepairing-manual-pairing._tcp"]}
 (ROOT / "iPadn/Info.plist").write_bytes(plistlib.dumps(info, sort_keys=False))
 privacy = {"NSPrivacyTracking": False, "NSPrivacyTrackingDomains": [], "NSPrivacyCollectedDataTypes": [],
            "NSPrivacyAccessedAPITypes": [

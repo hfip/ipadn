@@ -182,7 +182,8 @@ struct PackagesView: View {
                     job: item.makeInstallJob(),
                     packageFileURL: item.fileURL,
                     packageIconURL: item.iconURL,
-                    isTestFlight: true
+                    isTestFlight: true,
+                    isAppleTVPackage: item.isAppleTV
                 )
                 .sheetNotice()
                 .environmentObject(store)
@@ -640,7 +641,7 @@ struct PackagesView: View {
                     ]
                 )
                 .contextMenu {
-                    if item.canInstallOnCurrentDevice {
+                    if item.canInstallOnCurrentDevice || item.isAppleTV {
                         Button("安装", systemImage: "square.and.arrow.down") {
                             installingTFItem = item
                         }

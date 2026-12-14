@@ -134,6 +134,13 @@ struct InstallationSettingsView: View {
                     Text("适用于已配置 Surge、Loon 等代理规则的用户。")
                 }
             }
+            Section {
+                NavigationLink { AppleTVSettingsView() } label: {
+                    Label("Apple TV", systemImage: "appletv")
+                }.accessibilityIdentifier("installation.appletv")
+            } footer: {
+                Text("与 Apple TV 配对后，可以把 App Store 的 tvOS 应用直接安装到电视上。")
+            }
             if let helpURL = Self.helpURL {
                 Section {
                     Link("安装帮助", destination: helpURL)

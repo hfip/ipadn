@@ -29,6 +29,7 @@ use serde_json::{Value as Json, json};
 use tokio::io::AsyncReadExt;
 
 mod pairing;
+mod remote_device;
 
 const STAGING_DIRECTORY: &str = "PublicStaging";
 const STAGED_PACKAGE: &str = "PublicStaging/ipadn-native.ipa";
@@ -572,6 +573,64 @@ pub unsafe extern "C" fn iPadnNativePair(
 #[unsafe(no_mangle)]
 pub extern "C" fn iPadnNativePairCancel() {
     pairing::cancel();
+}
+
+/// Pairs with another device on the network (Apple TV) as a RemotePairing
+/// client. Blocks until pairing completes, fails, times out or is cancelled.
+///
+/// `events` receives, in order: connected, and pin-needed once the device is
+/// showing a PIN. The user types that PIN into the app, which hands it over
+/// with `iPadnNativePairRemoteSubmitPin`. The reply carries the device name
+/// and model, a non-reversible peer key, and the pairing file as base64.
+///
+/// # Safety
+/// `request` must be a valid NUL-terminated string. `context` must stay valid
+/// for the whole call; `events` may be invoked from another thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iPadnNativePairRemote(
+    request: *const c_char,
+    events: Option<pairing::EventCallback>,
+    context: *mut c_void,
+) -> *mut c_char {
+    let events = pairing::Events { callback: events, context };
+    run(request, move |request: remote_device::PairRemoteRequest| async move {
+        remote_device::pair_remote(request, events).await
+    })
+}
+
+/// Supplies the PIN the device is showing to the pairing waiting for it.
+/// Returns 1 when a pairing accepted it, 0 when none was waiting.
+///
+/// # Safety
+/// `pin` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iPadnNativePairRemoteSubmitPin(pin: *const c_char) -> i32 {
+    if pin.is_null() {
+        return 0;
+    }
+    let Ok(pin) = unsafe { CStr::from_ptr(pin) }.to_str() else {
+        return 0;
+    };
+    i32::from(remote_device::submit_pin(pin.trim().to_string()))
+}
+
+/// Stops a remote pairing that is waiting for the device or its PIN.
+#[unsafe(no_mangle)]
+pub extern "C" fn iPadnNativePairRemoteCancel() {
+    remote_device::cancel();
+}
+
+/// Reports whether a `_remotepairing._tcp` advertisement (its `identifier`
+/// and `authTag` TXT values) belongs to the device a pairing file was made
+/// with, so the caller can pick that device's current address and port.
+///
+/// # Safety
+/// `request` must be a valid NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn iPadnNativeAuthTagMatches(request: *const c_char) -> *mut c_char {
+    run(request, |request: remote_device::AuthTagRequest| async move {
+        remote_device::auth_tag_matches(request).await
+    })
 }
 
 /// Stops an upload in progress. A started system install cannot be stopped.

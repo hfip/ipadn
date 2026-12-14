@@ -55,7 +55,27 @@ enum NativeInstaller {
     struct Failure: LocalizedError, Equatable {
         let stage: String
         let detail: String
-        var errorDescription: String? { NativeInstaller.message(stage: stage, detail: detail) }
+        var targetKind: Target.Kind = .thisDevice
+        var errorDescription: String? { NativeInstaller.message(stage: stage, detail: detail, targetKind: targetKind) }
+    }
+
+    /// Where a native operation goes: this device through the loopback VPN,
+    /// or another paired device (Apple TV) at its network address. The Rust
+    /// request already carries host, port and pairing file, so both targets
+    /// share the same install path.
+    struct Target: Equatable {
+        enum Kind: Equatable { case thisDevice, appleTV }
+        var kind: Kind
+        var host: String
+        var port: UInt16
+        var pairingFileURL: URL
+        /// Shown in logs and messages; never an identifier or address.
+        var label: String
+
+        static func thisDevice(port: UInt16) -> Target {
+            Target(kind: .thisDevice, host: NativeInstaller.deviceAddress, port: port,
+                   pairingFileURL: NativeInstaller.pairingFileURL, label: "this device")
+        }
     }
 
     /// This device, as seen through the loopback VPN.
@@ -100,6 +120,11 @@ enum NativeInstaller {
     private static let pairFunction = symbol("iPadnNativePair", as: PairFunction.self)
     private static let listFunction = symbol("iPadnNativeList", as: LookupFunction.self)
     private static let pairCancelFunction = symbol("iPadnNativePairCancel", as: CancelFunction.self)
+    private typealias SubmitPinFunction = @convention(c) (UnsafePointer<CChar>) -> Int32
+    private static let pairRemoteFunction = symbol("iPadnNativePairRemote", as: PairFunction.self)
+    private static let pairRemoteSubmitPinFunction = symbol("iPadnNativePairRemoteSubmitPin", as: SubmitPinFunction.self)
+    private static let pairRemoteCancelFunction = symbol("iPadnNativePairRemoteCancel", as: CancelFunction.self)
+    private static let authTagMatchesFunction = symbol("iPadnNativeAuthTagMatches", as: LookupFunction.self)
 
     /// This build can list the apps installed on the device.
     static var listingIsAvailable: Bool { isAvailable && listFunction != nil }
@@ -107,13 +132,19 @@ enum NativeInstaller {
     /// This build can create a pairing file on the device.
     static var pairingIsAvailable: Bool { isAvailable && pairFunction != nil && pairCancelFunction != nil }
 
+    /// This build can pair with an Apple TV on the network.
+    static var remotePairingIsAvailable: Bool {
+        isAvailable && pairRemoteFunction != nil && pairRemoteSubmitPinFunction != nil
+            && pairRemoteCancelFunction != nil && authTagMatchesFunction != nil
+    }
+
     static var isAvailable: Bool {
         installFunction != nil && lookupFunction != nil && cancelFunction != nil && freeFunction != nil
     }
 
     // MARK: Pairing file
 
-    private static var directory: URL {
+    static var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(LocalResources.isPreview ? "NativeInstallPreview" : "NativeInstall", isDirectory: true)
     }
@@ -137,14 +168,18 @@ enum NativeInstaller {
     }
 
     static func importPairingFile(_ data: Data) throws {
+        try savePairingFile(data, to: pairingFileURL)
+    }
+
+    /// Stores a pairing file with credential-grade protection: excluded from
+    /// backups and unreadable while the device is locked.
+    static func savePairingFile(_ data: Data, to url: URL) throws {
         try validatePairingFile(data)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // The file is a credential for this device: keep it out of backups
-        // and unreadable while the device is locked.
-        try data.write(to: pairingFileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         var values = URLResourceValues(); values.isExcludedFromBackup = true
-        var url = pairingFileURL
-        try? url.setResourceValues(values)
+        var stored = url
+        try? stored.setResourceValues(values)
     }
 
     /// Imports a pairing file placed in iPadn's folder in the Files app
@@ -282,15 +317,25 @@ enum NativeInstaller {
         return try PropertyListSerialization.data(fromPropertyList: record, format: .binary, options: 0)
     }
 
-    private static func request(bundleID: String, package: URL?, port: UInt16, metadata: Data? = nil) throws -> String {
-        guard isAvailable else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
-        guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
-        guard hasPairingFile else { throw ToolError.message(AppText.text("请先在安装方式中导入配对文件。")) }
-        guard !bundleID.isEmpty else { throw ToolError.message(AppText.text("安装包信息不完整，无法安装。")) }
-        var body: [String: Any] = ["pairing_file": pairingFileURL.path, "host": deviceAddress,
-                                   "port": Int(port), "bundle_id": bundleID, "hostname": "iPadn"]
+    /// The Rust request for one target. Internal so tests can cover it.
+    static func requestBody(bundleID: String, package: URL?, target: Target, metadata: Data? = nil) -> [String: Any] {
+        var body: [String: Any] = ["pairing_file": target.pairingFileURL.path, "host": target.host,
+                                   "port": Int(target.port), "bundle_id": bundleID, "hostname": "iPadn"]
         if let package { body["ipa"] = package.path }
         if let metadata { body["metadata"] = metadata.base64EncodedString() }
+        return body
+    }
+
+    private static func request(bundleID: String, package: URL?, target: Target, metadata: Data? = nil) throws -> String {
+        guard isAvailable else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
+        guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
+        guard FileManager.default.fileExists(atPath: target.pairingFileURL.path) else {
+            throw ToolError.message(target.kind == .appleTV
+                ? AppText.text("请先与 Apple TV 配对。")
+                : AppText.text("请先在安装方式中导入配对文件。"))
+        }
+        guard !bundleID.isEmpty else { throw ToolError.message(AppText.text("安装包信息不完整，无法安装。")) }
+        let body = requestBody(bundleID: bundleID, package: package, target: target, metadata: metadata)
         return String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
     }
 
@@ -303,18 +348,19 @@ enum NativeInstaller {
         let apps: [InstalledApp]?
         let after: InstalledApp?
     }
-    private static func decode(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Reply {
-        guard let pointer else { throw Failure(stage: "reply", detail: "no reply") }
+    private static func decode(_ pointer: UnsafeMutablePointer<CChar>?,
+                               targetKind: Target.Kind = .thisDevice) throws -> Reply {
+        guard let pointer else { throw Failure(stage: "reply", detail: "no reply", targetKind: targetKind) }
         defer { freeFunction?(pointer) }
-        return try parse(Data(String(cString: pointer).utf8))
+        return try parse(Data(String(cString: pointer).utf8), targetKind: targetKind)
     }
-    private static func parse(_ data: Data) throws -> Reply {
+    private static func parse(_ data: Data, targetKind: Target.Kind = .thisDevice) throws -> Reply {
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data) else {
-            throw Failure(stage: "reply", detail: "unreadable reply")
+            throw Failure(stage: "reply", detail: "unreadable reply", targetKind: targetKind)
         }
         if !reply.ok {
             if reply.stage == "cancelled" { throw CancellationError() }
-            throw Failure(stage: reply.stage ?? "unknown", detail: reply.message ?? "")
+            throw Failure(stage: reply.stage ?? "unknown", detail: reply.message ?? "", targetKind: targetKind)
         }
         return reply
     }
@@ -350,21 +396,21 @@ enum NativeInstaller {
 
     /// Reports what the system has installed for `bundleID`. Also the
     /// connection check: it goes through the VPN, the pairing and the tunnel.
-    static func lookup(bundleID: String) async throws -> InstalledApp {
+    static func lookup(bundleID: String, target: Target? = nil) async throws -> InstalledApp {
         guard isAvailable else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
         guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
         let token = try await acquireGate(waitForCancelled: true)
         defer { end(token: token) }
         do {
-            return try await runWithPortRetry { port in
+            return try await runTarget(target) { target in
                 try Task.checkCancellation()
-                let body = try request(bundleID: bundleID, package: nil, port: port)
-                InstallLog.shared.add("native lookup (port \(port))")
+                let body = try request(bundleID: bundleID, package: nil, target: target)
+                InstallLog.shared.add("native lookup (\(target.label), port \(target.port))")
                 return try await withTaskCancellationHandler {
                     try await runBlocking {
                         guard let lookupFunction else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
-                        let reply = try decode(body.withCString { lookupFunction($0) })
-                        guard let app = reply.app else { throw Failure(stage: "reply", detail: "missing app") }
+                        let reply = try decode(body.withCString { lookupFunction($0) }, targetKind: target.kind)
+                        guard let app = reply.app else { throw Failure(stage: "reply", detail: "missing app", targetKind: target.kind) }
                         return app
                     }
                 } onCancel: {
@@ -380,21 +426,21 @@ enum NativeInstaller {
     }
 
     /// Every app the user installed on this device. Reads only; nothing changes.
-    static func installedApps() async throws -> [InstalledApp] {
+    static func installedApps(target: Target? = nil) async throws -> [InstalledApp] {
         guard isAvailable else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
         guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
         let token = try await acquireGate(waitForCancelled: true)
         defer { end(token: token) }
         do {
-            return try await runWithPortRetry { port in
+            return try await runTarget(target) { target in
                 try Task.checkCancellation()
-                let body = try request(bundleID: "*", package: nil, port: port)
-                InstallLog.shared.add("native list (port \(port))")
+                let body = try request(bundleID: "*", package: nil, target: target)
+                InstallLog.shared.add("native list (\(target.label), port \(target.port))")
                 return try await withTaskCancellationHandler {
                     try await runBlocking {
                         guard let listFunction else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
-                        let reply = try decode(body.withCString { listFunction($0) })
-                        guard let apps = reply.apps else { throw Failure(stage: "reply", detail: "missing apps") }
+                        let reply = try decode(body.withCString { listFunction($0) }, targetKind: target.kind)
+                        guard let apps = reply.apps else { throw Failure(stage: "reply", detail: "missing apps", targetKind: target.kind) }
                         return apps
                     }
                 } onCancel: {
@@ -436,9 +482,17 @@ enum NativeInstaller {
         }
     }
 
+    /// Runs one operation against a target. A nil target is this device,
+    /// whose port is discovered (and re-discovered once on failure); an
+    /// explicit target is used as resolved by the caller.
+    private static func runTarget<T>(_ target: Target?, _ work: (Target) async throws -> T) async throws -> T {
+        if let target { return try await work(target) }
+        return try await runWithPortRetry { port in try await work(.thisDevice(port: port)) }
+    }
+
     /// Installs `package`, replacing an installed copy in place. The package
     /// stays on this device; it is handed to the system installer directly.
-    static func install(package: URL, bundleID: String, blockUpdates: Bool = false,
+    static func install(package: URL, bundleID: String, blockUpdates: Bool = false, target: Target? = nil,
                         progress: @escaping @Sendable (Phase) -> Void) async throws -> Outcome {
         guard isAvailable else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
         guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
@@ -494,10 +548,10 @@ enum NativeInstaller {
         bgBox.assign(startedID)
         defer { bgBox.endIfNeeded() }
         do {
-            let outcome = try await runWithPortRetry { port in
+            let outcome = try await runTarget(target) { target in
                 try Task.checkCancellation()
-                let body = try request(bundleID: bundleID, package: package, port: port, metadata: metadata)
-                InstallLog.shared.add("native install started (port \(port))")
+                let body = try request(bundleID: bundleID, package: package, target: target, metadata: metadata)
+                InstallLog.shared.add("native install started (\(target.label), port \(target.port))")
                 return try await withTaskCancellationHandler {
                     try await runBlocking {
                         guard let installFunction else { throw ToolError.message(AppText.text("当前版本不包含原生安装组件。")) }
@@ -513,7 +567,7 @@ enum NativeInstaller {
                             default: handler(.connecting)
                             }
                         }
-                        let reply = try decode(body.withCString { installFunction($0, callback, box.toOpaque()) })
+                        let reply = try decode(body.withCString { installFunction($0, callback, box.toOpaque()) }, targetKind: target.kind)
                         return Outcome(upgraded: reply.upgraded ?? false, after: reply.after)
                     }
                 } onCancel: {
@@ -603,31 +657,181 @@ enum NativeInstaller {
 
     static func cancelPairing() { pairCancelFunction?() }
 
+    // MARK: Apple TV pairing
+
+    enum RemotePairingEvent: Equatable {
+        /// Connected to the device's manual-pairing service.
+        case connected
+        /// The device is showing a PIN; ask the user for it and call
+        /// `submitRemotePairingPIN`.
+        case pinNeeded
+    }
+
+    struct RemotePairingResult: Equatable {
+        let deviceName: String
+        let deviceModel: String
+        /// Non-reversible key telling paired devices apart; not a UDID.
+        let peerKey: String
+        let pairingFile: Data
+    }
+
+    private final class RemoteEventBox: @unchecked Sendable {
+        let handler: @Sendable (RemotePairingEvent) -> Void
+        init(_ handler: @escaping @Sendable (RemotePairingEvent) -> Void) { self.handler = handler }
+    }
+
+    /// Parses a successful remote-pairing reply. Internal so tests can cover it.
+    static func remotePairingResult(fromReply data: Data) throws -> RemotePairingResult {
+        _ = try parse(data, targetKind: .appleTV)
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = object["device_name"] as? String, !name.isEmpty,
+              let peerKey = object["peer_key"] as? String, !peerKey.isEmpty,
+              let encoded = object["pairing_file"] as? String,
+              let file = Data(base64Encoded: encoded) else {
+            throw Failure(stage: "reply", detail: "missing pairing result", targetKind: .appleTV)
+        }
+        return RemotePairingResult(deviceName: name,
+                                   deviceModel: object["device_model"] as? String ?? "",
+                                   peerKey: peerKey, pairingFile: file)
+    }
+
+    /// Pairs with an Apple TV at `host`:`port` (its manual-pairing service,
+    /// found by discovery). The TV shows a PIN; the `pinNeeded` event asks
+    /// the caller to collect it and hand it to `submitRemotePairingPIN`.
+    /// Blocks until pairing completes, fails, times out or is cancelled.
+    static func pairRemote(host: String, port: UInt16,
+                           events: @escaping @Sendable (RemotePairingEvent) -> Void) async throws -> RemotePairingResult {
+        guard remotePairingIsAvailable else { throw ToolError.message(AppText.text("当前版本不包含 Apple TV 配对组件。")) }
+        guard isSystemVersionSupported else { throw ToolError.message(AppText.text("原生安装需要 iOS 17.4 及以上系统。当前系统请改用「一键安装」或「本机证书」。")) }
+        let token = try await acquireGate(waitForCancelled: true)
+        defer { end(token: token) }
+        let body = String(decoding: try JSONSerialization.data(withJSONObject:
+            ["host": host, "port": Int(port), "hostname": remotePairingHostLabel]), as: UTF8.self)
+        InstallLog.shared.add("apple tv pairing started (port \(port))")
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await runBlocking {
+                    guard let pairRemoteFunction, let freeFunction else {
+                        throw ToolError.message(AppText.text("当前版本不包含 Apple TV 配对组件。"))
+                    }
+                    let box = Unmanaged.passRetained(RemoteEventBox(events))
+                    defer { box.release() }
+                    let callback: EventFunction = { context, kind, _ in
+                        guard let context else { return }
+                        let handler = Unmanaged<RemoteEventBox>.fromOpaque(context).takeUnretainedValue().handler
+                        switch kind {
+                        case 0: handler(.connected)
+                        case 1: handler(.pinNeeded)
+                        default: break
+                        }
+                    }
+                    guard let reply = body.withCString({ pairRemoteFunction($0, callback, box.toOpaque()) }) else {
+                        throw Failure(stage: "reply", detail: "no reply", targetKind: .appleTV)
+                    }
+                    defer { freeFunction(reply) }
+                    return try remotePairingResult(fromReply: Data(String(cString: reply).utf8))
+                }
+            } onCancel: {
+                cancelRemotePairing()
+            }
+            InstallLog.shared.add("apple tv pairing finished")
+            return result
+        } catch {
+            if let failure = error as? Failure {
+                InstallLog.shared.add("apple tv pairing failed at \(failure.stage): \(failure.detail.prefix(200))")
+            }
+            throw error
+        }
+    }
+
+    /// The PIN the TV shows is exactly six digits; anything else must never
+    /// reach the pairing library.
+    static func isValidRemotePairingPIN(_ pin: String) -> Bool {
+        pin.count == 6 && pin.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    /// Stable per-install host label for remote pairing. The pairing file
+    /// identifier derives from it, so it must not be the same for every
+    /// install of the app.
+    static var remotePairingHostLabel: String {
+        let key = "appletv.hostLabel"
+        if let label = UserDefaults.standard.string(forKey: key) { return label }
+        let label = "iPadn-" + UUID().uuidString.prefix(8)
+        UserDefaults.standard.set(label, forKey: key)
+        return label
+    }
+
+    /// Hands the PIN shown on the TV to the pairing waiting for it.
+    @discardableResult
+    static func submitRemotePairingPIN(_ pin: String) -> Bool {
+        guard isValidRemotePairingPIN(pin) else { return false }
+        guard let pairRemoteSubmitPinFunction else { return false }
+        return pin.withCString { pairRemoteSubmitPinFunction($0) } == 1
+    }
+
+    static func cancelRemotePairing() { pairRemoteCancelFunction?() }
+
+    /// Whether a `_remotepairing._tcp` advertisement belongs to the device
+    /// this pairing file was made with. A hint for picking the endpoint;
+    /// pair-verify still decides trust.
+    static func authTagMatches(pairingFileURL: URL, identifier: String, authTag: String) async -> Bool {
+        guard let authTagMatchesFunction, let freeFunction else { return false }
+        let body = String(decoding: (try? JSONSerialization.data(withJSONObject:
+            ["pairing_file": pairingFileURL.path, "identifier": identifier, "auth_tag": authTag])) ?? Data(),
+            as: UTF8.self)
+        return await withCheckedContinuation { continuation in
+            let thread = Thread {
+                let matches = body.withCString { authTagMatchesFunction($0) }.map { reply -> Bool in
+                    defer { freeFunction(reply) }
+                    guard let object = try? JSONSerialization.jsonObject(
+                        with: Data(String(cString: reply).utf8)) as? [String: Any] else { return false }
+                    return object["matches"] as? Bool ?? false
+                } ?? false
+                continuation.resume(returning: matches)
+            }
+            thread.name = "iPadn.NativeInstaller.authTag"
+            thread.stackSize = blockingStackSize
+            thread.start()
+        }
+    }
+
     // MARK: Messages
 
-    static func message(stage: String, detail: String) -> String {
+    static func message(stage: String, detail: String, targetKind: Target.Kind = .thisDevice) -> String {
         let lowered = detail.lowercased()
+        let appleTV = targetKind == .appleTV
         switch stage {
         case "connect":
-            return AppText.text("无法连接本机安装服务。请先在 LocalDevVPN 中点按连接，并保持 Wi-Fi 开启；如果正在使用其他代理或 VPN，需要先切换到 LocalDevVPN。")
+            return appleTV
+                ? AppText.text("无法连接 Apple TV。请确认它已开机、与 iPhone 在同一 Wi-Fi 网络下，然后重试。")
+                : AppText.text("无法连接本机安装服务。请先在 LocalDevVPN 中点按连接，并保持 Wi-Fi 开启；如果正在使用其他代理或 VPN，需要先切换到 LocalDevVPN。")
         case "pairing_file":
             return AppText.text("无法读取配对文件，请重新导入。")
         case "pairing" where lowered.contains("pair-verify") || lowered.contains("auth") || lowered.contains("srp"):
             return AppText.text("配对没有完成。请确认输入的配对码正确，然后重试。")
         case "pairing":
-            return AppText.text("系统没有接受这份配对文件。配对文件可能已失效（系统更新、还原或重新信任电脑之后），请在电脑上重新生成并导入。")
+            return appleTV
+                ? AppText.text("Apple TV 没有接受这份配对。配对可能已失效，请移除后重新配对，并确认配对时停留在「遥控器与设备」页面。")
+                : AppText.text("系统没有接受这份配对文件。配对文件可能已失效（系统更新、还原或重新信任电脑之后），请在电脑上重新生成并导入。")
         case "tunnel":
-            return AppText.text("已连接但无法建立安装通道。请确认设备已解锁，然后重试。")
+            return appleTV
+                ? AppText.text("已连接 Apple TV，但无法建立安装通道。请确认它已开机并停留在主屏幕，然后重试。")
+                : AppText.text("已连接但无法建立安装通道。请确认设备已解锁，然后重试。")
         case "lookup":
             return AppText.text("无法读取设备上的应用信息，请重试。")
         case "listen", "accept":
             return AppText.text("无法开始配对，请确认已允许 iPadn 访问本地网络，然后重试。")
         case "timeout":
-            return AppText.text("等待配对超时。请重新开始，并在 5 分钟内于「设置」中完成配对。")
+            return appleTV
+                ? AppText.text("等待配对超时。请重新开始，在 Apple TV 上打开「设置 › 遥控器与设备 › 遥控器 App 与设备」并停留在该页面，输入电视上显示的配对码。")
+                : AppText.text("等待配对超时。请重新开始，并在 5 分钟内于「设置」中完成配对。")
         case "package":
             return AppText.text("无法读取安装包文件，请重新下载。")
         case "upload":
-            return lowered.contains("nospace") || lowered.contains("no space") ? AppText.text("设备存储空间不足，无法安装。") : AppText.text("安装包传输中断，请保持 LocalDevVPN 连接后重试。")
+            if lowered.contains("nospace") || lowered.contains("no space") { return AppText.text("设备存储空间不足，无法安装。") }
+            return appleTV
+                ? AppText.text("安装包传输中断，请确认 Apple TV 与 iPhone 仍在同一 Wi-Fi 网络下后重试。")
+                : AppText.text("安装包传输中断，请保持 LocalDevVPN 连接后重试。")
         case "install":
             if lowered.contains("applicationverificationfailed") || lowered.contains("verification") {
                 return AppText.text("系统无法验证这个安装包。请确认它是用当前登录设备 App Store 的账号获取的，或重新下载。")

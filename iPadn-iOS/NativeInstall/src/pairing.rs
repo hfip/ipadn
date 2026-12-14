@@ -42,7 +42,7 @@ unsafe impl Send for Events {}
 unsafe impl Sync for Events {}
 
 impl Events {
-    fn send(&self, kind: i32, payload: &str) {
+    pub(crate) fn send(&self, kind: i32, payload: &str) {
         if let (Some(callback), Ok(text)) = (self.callback, CString::new(payload)) {
             callback(self.context, kind, text.as_ptr());
         }

@@ -16,6 +16,9 @@ struct PackageInstallationView: View {
     var packageIconURL: URL? = nil
     /// TestFlight IPAs carry SINF without an App Store `iTunesMetadata.plist` purchase record.
     var isTestFlight = false
+    /// The package is a tvOS build: it installs to a paired Apple TV over
+    /// the network, never to this device.
+    var isAppleTVPackage = false
     /// Called when native installation completes successfully.
     var onInstalled: (() -> Void)? = nil
     @State private var busy = false
@@ -40,7 +43,14 @@ struct PackageInstallationView: View {
     @State private var followUpTask: Task<Void, Never>?
     /// Native installation only: keep the App Store from offering updates.
     @State private var blockUpdates = false
-    private var native: Bool { store.settings.usesNativeInstallation }
+    private var isTVPackage: Bool { isAppleTVPackage || job.platformLabel == "tvOS" }
+    /// tvOS packages always take the native path, to the Apple TV.
+    private var native: Bool { isTVPackage || store.settings.usesNativeInstallation }
+    @State private var appleTVDevices: [AppleTVDevice] = []
+    @State private var selectedAppleTVID: String?
+    private var selectedAppleTV: AppleTVDevice? {
+        appleTVDevices.first { $0.id == selectedAppleTVID } ?? appleTVDevices.first
+    }
     private var resolvedFileURL: URL? { packageFileURL ?? manager.fileURL(job) }
     private var resolvedIconURL: URL? { packageIconURL ?? job.displayApp(packageIcon: manager.packageIconURL(job)).iconURL }
     private var isNativeCancellable: Bool { nativePhase?.isCancellable == true }
@@ -83,7 +93,8 @@ struct PackageInstallationView: View {
                             .frame(maxWidth: .infinity)
                             .animation(.easeOut(duration: 0.15), value: busy || openingSystem || cancelling || nativePhase != nil)
                         }
-                        .buttonStyle(PrimaryButtonStyle()).disabled(busy || openingSystem || cancelling || nativePhase != nil)
+                        .buttonStyle(PrimaryButtonStyle()).disabled(busy || openingSystem || cancelling || nativePhase != nil
+                            || (isTVPackage && selectedAppleTV == nil))
                         .accessibilityIdentifier("installation.request")
                         if canCancel || isLockedInSystemInstall {
                             Button {
@@ -113,8 +124,28 @@ struct PackageInstallationView: View {
                     }
                     .frame(maxWidth: .infinity).padding(.vertical, 10)
                 }
+                if isTVPackage {
+                    Section {
+                        if appleTVDevices.isEmpty {
+                            Label("还没有配对的 Apple TV", systemImage: "appletv")
+                            NavigationLink { AppleTVSettingsView() } label: {
+                                Text("与 Apple TV 配对")
+                            }.accessibilityIdentifier("installation.appletv-pair")
+                        } else {
+                            Picker("安装到", selection: Binding(
+                                get: { selectedAppleTV?.id ?? "" },
+                                set: { selectedAppleTVID = $0; AppleTVDeviceStore.selectedID = $0 })) {
+                                ForEach(appleTVDevices) { device in
+                                    Text(device.name).tag(device.id)
+                                }
+                            }.accessibilityIdentifier("installation.appletv-target")
+                        }
+                    } header: { Text("Apple TV") } footer: {
+                        Text("安装前请确认 Apple TV 已开机，并与 iPhone 在同一 Wi-Fi 网络下。")
+                    }
+                }
                 if let nativePhase {
-                    Section { NativeProgressRow(phase: nativePhase, cancelling: cancelling) }
+                    Section { NativeProgressRow(phase: nativePhase, cancelling: cancelling, isAppleTV: isTVPackage) }
                 } else if started {
                     Section {
                         TimelineView(.periodic(from: .now, by: 0.5)) { _ in
@@ -124,7 +155,7 @@ struct PackageInstallationView: View {
                 } else if let message {
                     Section { Label(message, systemImage: "checkmark.circle.fill").font(.subheadline).foregroundStyle(.primary) }
                 }
-                if native && !isTestFlight {
+                if native && !isTestFlight && !isTVPackage {
                     Section {
                         Toggle("阻止 App Store 更新", isOn: $blockUpdates)
                             .disabled(nativePhase != nil)
@@ -139,7 +170,9 @@ struct PackageInstallationView: View {
                     }.accessibilityIdentifier("installation.settings")
                     .disabled(nativePhase != nil)
                 } footer: {
-                    if native {
+                    if isTVPackage {
+                        Text("通过原生安装发送到 Apple TV，App Store 能识别并更新这个应用；电视上已有的版本会被直接覆盖，数据保留。")
+                    } else if native {
                         Text("安装前请先在 LocalDevVPN 中点按连接，完成前请勿退出 iPadn。\n安装后 App Store 能识别并更新这个应用；设备上已有的 App Store 版本会被直接覆盖，数据保留。")
                     } else {
                         Text(installationHint)
@@ -154,6 +187,8 @@ struct PackageInstallationView: View {
                 .sheet(item: $sharedFile) { ShareSheet(items: [$0.url]) }
                 .compatibleOnChange(of: scenePhase) { phase in if phase != .active { openingSystem = false } }
                 .onAppear {
+                    appleTVDevices = AppleTVDeviceStore.load()
+                    selectedAppleTVID = AppleTVDeviceStore.selectedID
                     guard startsAutomatically, !attempted, autoStartTask == nil else { return }
                     autoStartPending = true
                     autoStartTask = Task { @MainActor in
@@ -241,7 +276,16 @@ struct PackageInstallationView: View {
             }
             do {
                 guard let file = resolvedFileURL else { throw ToolError.message(AppText.text("找不到安装包文件，请重新下载。")) }
-                let outcome = try await NativeInstaller.install(package: file, bundleID: job.app.bundleID, blockUpdates: !isTestFlight && blockUpdates) { phase in
+                var target: NativeInstaller.Target?
+                if isTVPackage {
+                    guard let device = selectedAppleTV else {
+                        throw ToolError.message(AppText.text("请先与 Apple TV 配对。"))
+                    }
+                    target = try await AppleTVDiscovery.target(for: device)
+                }
+                let outcome = try await NativeInstaller.install(package: file, bundleID: job.app.bundleID,
+                                                                blockUpdates: !isTestFlight && !isTVPackage && blockUpdates,
+                                                                target: target) { phase in
                     Task { @MainActor in
                         guard attempt == current, nativePhase != nil else { return }
                         nativePhase = phase
@@ -254,7 +298,7 @@ struct PackageInstallationView: View {
                 guard attempt == current else { return }
                 UX.feedback()
                 onInstalled?()
-                message = (!isTestFlight && outcome.after?.recognisedByAppStore == false)
+                message = (!isTestFlight && !isTVPackage && outcome.after?.recognisedByAppStore == false)
                     ? AppText.text("安装完成，但系统没有保留这个安装包的购买记录，App Store 可能无法识别它。")
                     : outcome.upgraded ? AppText.text("已覆盖安装，原有数据保留。") : AppText.text("安装完成。")
                 if !isTestFlight, blockUpdates, outcome.after?.updatesBlocked == true {
@@ -352,11 +396,13 @@ struct PackageInstallationView: View {
 private struct NativeProgressRow: View {
     let phase: NativeInstaller.Phase
     var cancelling = false
+    var isAppleTV = false
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             switch phase {
             case .connecting:
-                Label(cancelling ? "正在取消连接…" : "正在连接本机安装服务…", systemImage: "point.3.connected.trianglepath.dotted")
+                Label(cancelling ? "正在取消连接…" : isAppleTV ? "正在连接 Apple TV…" : "正在连接本机安装服务…",
+                      systemImage: "point.3.connected.trianglepath.dotted")
                 ProgressView().tint(UX.tint)
             case .uploading(let fraction):
                 Label(cancelling ? "正在取消传输…" : "正在传输安装包 \(Int(fraction * 100))%", systemImage: "arrow.down.app")

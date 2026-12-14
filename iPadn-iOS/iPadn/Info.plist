@@ -258,11 +258,12 @@
 		</dict>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>通过本机回环地址加载签名资源和提供安装包文件，并查找本机的安装服务。</string>
+	<string>通过本机回环地址加载签名资源和提供安装包文件，并查找本机与 Apple TV 的安装服务。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotepairing._tcp</string>
 		<string>_remotepairing-pairable-host._tcp</string>
+		<string>_remotepairing-manual-pairing._tcp</string>
 	</array>
 </dict>
 </plist>
